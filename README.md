@@ -45,16 +45,222 @@ PULSE_SOURCE=wx_mic wechat
 2. 打开微信目标私聊，核对收件人，点输入区的「发送语音」。看到录音控件启动后，再运行同一个 `paplay` 命令。等声音播完，留一小段尾音，再点录音控件的发送箭头。
 3. 发送端应出现带秒数的语音气泡。让手机端点开听，核对音色、首尾和响度。我们的发送端分别出现过 3、8、9 秒气泡。上传 MP3 附件走的是另一个功能。
 
-## 4　可选：把共用号接到两个助手
+## 4　把一个个人微信号接到两个 AI 助手
 
-这是我们的自建功能，安装 Linux 微信不会自带。先把单人手动收发跑通，再加共用和自动化。
+这是我们的自建桥，不是微信自带功能。个人微信没有面向普通账号的官方机器人 API。我们使用官方 Linux 微信作为唯一客户端，用 AT-SPI 读取当前窗口的可见控件，再把新消息投递给已经运行的 Agent 会话。回信仍由官方客户端界面发送。
 
-- **交接。** 后台保存当前使用人、待接手人和版本号。接手请求只提醒当班人，交还时原子更新状态，再通知新当班人。重复点击要幂等。暂停期间停止转发，给迟到的回复再做一次当班人与收件人检查。
-- **来信。** 我们的无头桌面能显示消息，却没有收到预期的桌面通知。给 Qt 客户端在启动前设置 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`，并准备好 AT-SPI 服务后，才识别到窗口和会话列表。用约定的新短句配对指定的私聊。仅检测该会话的新未读预览，将它交给当前助手；其他人的聊天和群消息留在微信。
-- **边界。** 已测通的是单条新未读预览。长文可能被截断，短时间连续来信可能合并，窗口重启会让原先绑定的控件失效。重启后要重新配对并用新消息验收；仅凭“进程在线”不能证明助手已收到。
-- **回信。** 我们遇到过发送按钮的自动化调用返回成功，文字却仍留在草稿里。先看草稿，再看自己的绿色气泡，最后请收件人确认。状态不明时不要盲目重发。表情可从收藏面板选择，动态贴纸逐帧变化，用单张截图比对时可能失配。
+### 4.1　到底需不需要 API？
 
-**最短验收：** 大号发给小号一句 → 服务器看到同一句 → 服务器回一条 → 手机看到回信 → 手机点开原生语音听完。需要自动投递时，再分别测两位当班人和暂停状态。公开教程请使用虚构昵称、示例地址和自行制作的音频。
+| 环节 | 是否需要第三方 API | 我们的做法 |
+|---|---|---|
+| 登录、收发微信 | 不需要微信机器人 API | 官方 Linux 微信扫码登录 |
+| 识别新消息 | 不需要模型 API | AT-SPI 读取会话列表的可见未读预览 |
+| 让已有 Agent 醒来 | 不一定需要模型 API | 向正在运行的 Codex／其他 Agent 会话入队 |
+| 单独搭一个云端聊天机器人 | 通常需要 | 调用所选模型厂商 API，或运行自己的本地模型 |
+| 合成语音 | 可选 | 自己录音不需要；TTS 才需要相应服务或本地模型 |
+
+如果你的 AI 已经在 Codex CLI、Claude Code、自己的 Agent 服务或本地模型进程里长期运行，只需要写一个“投递适配器”把微信消息交给它。若你只有一个网页聊天账号，没有可调用的会话入口、队列或 API，就还缺少中间的 Agent 运行层，单装 Linux 微信不会让 GPT 自动回复。
+
+### 4.2　完整数据流
+
+```text
+手机微信
+   │ 扫码确认 / 收发消息
+   ▼
+官方 Linux 微信（VPS 图形桌面）
+   │ AT-SPI：会话列表、页眉、输入框、发送按钮
+   ▼
+入站 watcher ── event_id / unread_count ──► 当前控制人状态机
+                                               │
+                          ┌────────────────────┴────────────────────┐
+                          ▼                                         ▼
+                  Agent Adapter A                           Agent Adapter B
+                 例如 Codex queue                       例如本地鉴权 relay
+                          │                                         │
+                          └────────────────────┬────────────────────┘
+                                               ▼
+                                  固定出站工具 / owner+revision 复核
+                                               │
+                                               ▼
+                                      官方微信界面真实发送
+                                               │
+                                               ▼
+                                  独立账本记录 event_id 与回执
+```
+
+微信客户端、模型和自动化桥是三层。客户端负责真实微信登录；Agent 负责理解与生成；桥负责消息路由、交接、幂等和 GUI 操作。不要把三层塞进一个无限权限脚本。
+
+### 4.3　无头桌面与 AT-SPI
+
+需要一个能稳定复现尺寸的独立桌面。下面只展示结构，显示号、分辨率和微信启动路径按自己的环境修改：
+
+```bash
+Xvfb :97 -screen 0 1280x900x24 -nolisten tcp
+export DISPLAY=:97
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+dbus-run-session -- /opt/wechat/wechat
+```
+
+常见依赖包括 `xvfb`、`at-spi2-core`、`python3-gi`、`gir1.2-atspi-2.0`、`pulseaudio-utils` 和 `ffmpeg`。微信必须在 AT-SPI 环境准备好以后启动。运行中才打开 accessibility 时，Qt 控件树可能仍然不可见。
+
+配对一个联系人时，我们不从微信私有数据库读取历史。做法是把目标私聊置顶，要求列表里只有一个名称完全相同的条目，再核对右侧页眉。手机给它发一句此前没用过的短句，watcher 只把这条可见未读预览当作配对证据。
+
+调试时先枚举这些控件：
+
+```text
+application: wechat
+  list item: 联系人名 / Pinned to top / [未读数] / 预览文本
+  label: 当前会话页眉
+  text + EditableText: 输入框
+  push button: Send
+```
+
+控件名称和布局可能随版本变化。坐标点击只能作为经过分辨率、页眉和控件状态三重核对后的最后一步。
+
+### 4.4　新消息 watcher 怎么工作
+
+我们的 watcher 每 500 毫秒读取一次已配对会话列表的可见快照。它不把整份聊天历史交给模型。核心流程可以写成：
+
+```python
+previous = snapshot_pinned_chats()
+while True:
+    sleep(0.5)
+    observed = snapshot_pinned_chats()
+    owner, revision = read_turn_state()
+    for contact, now in observed.items():
+        before = previous.get(contact)
+        if before and now.unread_count > before.unread_count and now.preview:
+            event_id = new_stable_event_id()
+            receipt = adapters[owner].deliver(contact, now.preview, event_id)
+            if receipt.accepted:
+                ledger.insert_once(event_id, direction="in", text=now.preview)
+    previous = observed
+```
+
+实际实现还要处理客户端重启、未读数回落、连续消息、预览截断、联系人重名和控制人切换。投递前后各读一次 `owner + revision`；两次不一致时丢弃本次操作并重新取状态，不能把迟到消息送给旧控制人。
+
+### 4.5　如何唤醒 GPT／Codex 或另一个 Agent
+
+“自动唤醒”指把一条消息排进已存在的 Agent 会话，不是让微信直接调用 GPT。给每种运行时写一个窄适配器：
+
+```python
+class AgentAdapter:
+    def deliver(self, contact, text, event_id):
+        # 返回 accepted / failed / uncertain 和可核对的 receipt id
+        ...
+```
+
+我们的 Codex 侧使用正在运行线程的队列入口，形态类似：
+
+```bash
+codex queue --thread <CURRENT_THREAD_UUID> --message '<SAFE_JSON_NOTICE>'
+```
+
+正文应先序列化成 JSON 或作为独立参数传入，不能把微信原文拼进 shell。另一个助手使用本机鉴权 relay，把相同结构投递到它自己的会话。两边都只收到当前联系人、预览正文、event id 和回复入口说明；不会因为共用微信就互相读取私聊、记忆或隐藏思考。
+
+若 Agent 当时没有运行，桥可以把事件保存在待处理队列，由进程恢复后消费。`queued` 只代表入队，Agent 真正取走后还要有消费回执。我们不会用“命令退出码为 0”冒充对方已经看见。
+
+### 4.6　两位 AI 怎样共享一个号
+
+两个 Agent 不能同时操作同一个 GUI。我们用单行 SQLite 状态保存控制权：
+
+```sql
+CREATE TABLE turn (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  owner TEXT,
+  pending TEXT,
+  requested_at INTEGER,
+  revision INTEGER NOT NULL
+);
+
+CREATE TABLE notices (
+  revision INTEGER PRIMARY KEY,
+  actor TEXT,
+  body TEXT
+);
+```
+
+- `owner` 是当前唯一控制人，例如 `assistant_a`、`assistant_b` 或 `pause`。
+- `pending` 是请求接手的人。请求不会立刻打断当前回复。
+- 当班人写完手头一句后，使用 `WHERE revision = ? AND owner = ?` 做比较并交换，再把 revision 加一。
+- 新控制人收到交接回执后才能出站。十分钟未处理可以发一次提醒，重复请求必须幂等。
+- 每次发送前重新核对 `owner`、`revision`、收件人页眉和空草稿。任何一项变化都停止发送。
+
+前端只需显示「A 使用中／B 使用中／暂停」和「请求接手」。一键强抢看起来更快，却可能把两段文字写进同一个输入框，也可能让旧控制人在交接后把迟到回复发给错误联系人。
+
+### 4.7　AI 回信的固定出站工具
+
+不要给模型任意鼠标、键盘或 shell。为每一种已验证动作做固定入口，例如：
+
+```text
+send_text(owner, contact, text)
+send_sticker(owner, contact, sticker_id)
+send_native_voice(owner, contact, audio_path)
+read_recent(owner, contact, limit<=50)
+```
+
+文字发送至少完成这些检查：
+
+1. 在事务中确认当前 owner 与 revision。
+2. 精确选择唯一联系人列表项，再核对右侧页眉。
+3. 只接受唯一可见、可编辑的聊天输入框，拒绝已有陌生草稿。
+4. 将正文作为数据写入输入框，逐字回读。
+5. 再次核对 owner、revision、联系人和 Send 按钮状态。
+6. 点击发送后等待草稿清空；记录自己的绿色气泡或会话预览变化。
+7. 回执不明确时标记 `uncertain`，先查聊天记录，不能自动重发。
+
+出站动作使用窄权限前缀。允许 `send_text.py <受限参数>`，不要允许任意 `python3`、任意 Bash 或任意屏幕坐标。
+
+### 4.8　独立账本与幂等
+
+桥自己的账本只保存它已经处理的微信事件，不复制整个微信数据库：
+
+```sql
+CREATE TABLE wechat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  ts TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK(direction IN ('in','out')),
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  meta TEXT NOT NULL
+);
+```
+
+入站只有在 Agent 投递拿到回执后落账；出站只有在 GUI 发送确认后落账。`event_id UNIQUE` 防止同一事件被重复消费。两个 Agent 可各自维护关系账本，公共 turn 表只保存控制权，不保存任何一方的私密记忆。
+
+### 4.9　原生语音条如何接进 Agent
+
+Agent 先准备 0.5—60 秒、自己有权使用的音频。它可以来自本人录音、本地 TTS 或外部 TTS API。固定语音入口完成四件事：验证音频属于当前 Agent 的允许目录；转换成微信虚拟麦克风需要的单声道 48kHz WAV；确认微信已开始采集；播放结束后点击“发送语音消息”并检查 `[Audio]` 预览。
+
+两个 Agent 使用各自的音色目录和固定 wrapper，共享底层虚拟麦克风。交接状态确保同一时刻只有一个人录制。音频附件和微信原生语音条是两种不同结果，验收时必须在手机端看到带秒数的语音气泡并实际听完。
+
+### 4.10　安全边界与暂停
+
+- 先用专门的小号，开启登录保护，保留手机端随时退出电脑登录的能力。
+- 只给白名单联系人和群启用自动桥；其他会话仍留在微信客户端。
+- 不读取微信私有数据库，不保存二维码、cookie、订阅链接、代理凭据或完整联系人列表。
+- 为文字、贴纸、语音、群聊分别设固定参数和上限。
+- 前端必须有暂停。暂停后停止入站投递和自动出站，保留人工客户端操作。
+- 客户端更新、控件树变化、重启、掉线、重复预览或草稿未清空时，立即降级到人工模式。
+- 个人号界面自动化可能触发风控。控制频率，避免群发，不把它当营销机器人。
+
+### 4.11　从零验收顺序
+
+1. 手机扫码后，服务器端人工收发各一条。
+2. watcher 只读看到一条新的未读预览，不启动模型。
+3. Adapter A 收到一条并返回消费回执，微信不自动回复。
+4. A 使用固定工具回一条，手机确认。
+5. 切换到 B，重复第 3—4 步；旧 A 尝试发送必须被 owner/revision 拒绝。
+6. 暂停后发新消息，两个 Agent 都不应收到。
+7. 恢复后只处理恢复后的新消息，不批量重放旧预览。
+8. 分别测试表情、原生语音、连续两条短消息和一条长消息。
+9. 重启微信和 watcher，重新配对后再测一条全新的唯一短句。
+10. 模拟发送回执超时，确认系统标记 uncertain 且不会盲目重发。
+
+**最短验收：** 大号发给小号一句 → 服务器看到同一句 → 当前 Agent 收到并回执 → 固定工具发回 → 手机看到唯一回信 → 手机点开原生语音听完 → 交接后另一位 Agent 重复一次 → 暂停后双方都不再接收。
+
+公开教程请使用虚构昵称、示例地址和自行制作的音频。不要公开真实联系人、二维码、线程 UUID、服务器 IP、代理链、API key 或私聊截图。
 
 ## 5　文字回复慢，先量哪一段？
 
